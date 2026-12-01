@@ -37,6 +37,16 @@ https://docs.linuxlive.com/spec/building-locally/ for the full list.
     sudo podman build -t localhost/gavi-burger build/ctx
     sudo bash scripts/assemble-iso.sh build/ctx localhost/gavi-burger build/gavi-burger.iso
 
+## Configurar cada pantalla
+
+Edita `/etc/gavi/pantalla.txt` con `sudoedit`. La imagen trae `Pantalla 1`.
+Usa el mismo nombre que figura en el panel y en `orientacion.json`. Tras editarlo,
+reinicia el equipo y comprueba la URL con `/usr/local/bin/gavi-screen url`.
+
+En USB, arranca con persistencia para conservar el cambio. Configura la Wi‑Fi
+con `sudo nmcli --ask device wifi connect "NOMBRE_WIFI"` y aprovisiona una
+cuenta para SSH con tu clave pública o con una contraseña configurada localmente.
+
 ## Then boot it
 
 Put the ISO on a USB stick and start a PC from it: https://linuxlive.com/learn/
