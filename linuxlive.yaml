@@ -14,8 +14,8 @@ branding:
 settings:
   autologin: true
 firefox:
-  # Genera la política de Firefox. El kiosco aplica su pantalla al arrancar.
-  homepage: "https://gaviburger.com/index.php"
+  # Pantalla predeterminada. El USB puede cambiarla al arrancar.
+  homepage: "https://gaviburger.com/index.php?screen=Pantalla+1"
 kiosk:
   app: firefox
 persistence: true
