@@ -1,5 +1,7 @@
 #!/bin/bash
-set -u
+set -eu
+
+install -d /etc/systemd/system /usr/local/bin
 
 enable_svc() {
     local svc="$1"
@@ -10,36 +12,67 @@ enable_svc() {
     done
     [ -z "$path" ] && { echo "AVISO: $svc no encontrado"; return 0; }
     mkdir -p "/etc/systemd/system/${target}.wants"
-    ln -sf "$path" "/etc/systemd/system/${target}.wants/${svc}" || true
+    ln -sf "$path" "/etc/systemd/system/${target}.wants/${svc}"
 }
 
-# ============================================================
-# 1. WIFI
-# ============================================================
-UUID=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "b1f2a3c4-0000-1111-2222-333344445555")
-mkdir -p /etc/NetworkManager/system-connections
-cat > /etc/NetworkManager/system-connections/Telecable_feNq.nmconnection << EOF
-[connection]
-id=Telecable_feNq
-uuid=${UUID}
-type=wifi
-autoconnect=true
+# Configuración persistente de cada equipo
+install -d -m 0755 /etc/gavi
+if [ ! -e /etc/gavi/pantalla.txt ]; then
+    printf '%s\n' 'Pantalla 1' > /etc/gavi/pantalla.txt
+fi
 
-[wifi]
-mode=infrastructure
-ssid=Telecable_feNq
+cat > /usr/local/bin/gavi-screen << 'PYEOF'
+#!/usr/bin/python3
+import argparse
+import json
+from pathlib import Path
+from urllib.parse import urlencode
 
-[wifi-security]
-key-mgmt=wpa-psk
-psk=m3F9C3YA
+SCREEN_PATH = Path("/etc/gavi/pantalla.txt")
+HOME_URL = "https://gaviburger.com/index.php"
 
-[ipv4]
-method=auto
+def read_screen(path):
+    screen = path.read_text(encoding="utf-8").strip()
+    if not screen or len(screen.splitlines()) != 1:
+        raise ValueError(f"{path}: escribe un nombre de pantalla en una sola línea")
+    return screen
 
-[ipv6]
-method=auto
-EOF
-chmod 600 /etc/NetworkManager/system-connections/Telecable_feNq.nmconnection
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=("name", "url", "firefox"))
+    args = parser.parse_args()
+    screen = read_screen(SCREEN_PATH)
+    url = f"{HOME_URL}?{urlencode({'screen': screen})}"
+    if args.mode == "name":
+        print(screen)
+    elif args.mode == "url":
+        print(url)
+    else:
+        directory = Path("/var/lib/flatpak/extension/org.mozilla.firefox.systemconfig")
+        for arch in sorted(directory.iterdir()) if directory.is_dir() else ():
+            policy = arch / "stable/policies/policies.json"
+            if policy.is_file():
+                data = json.loads(policy.read_text(encoding="utf-8"))
+                policies = data.setdefault("policies", {})
+                policies.setdefault("Preferences", {})["browser.sessionstore.resume_from_crash"] = {
+                    "Value": False, "Status": "locked"
+                }
+                policies["Homepage"] = {
+                    "URL": url, "Locked": True, "StartPage": "homepage"
+                }
+                updated = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+                if updated != policy.read_text(encoding="utf-8"):
+                    temporary = policy.with_suffix(".tmp")
+                    temporary.write_text(updated, encoding="utf-8")
+                    temporary.chmod(0o644)
+                    temporary.replace(policy)
+                return
+        raise FileNotFoundError("No se encontró la política de Firefox Flatpak")
+
+if __name__ == "__main__":
+    main()
+PYEOF
+chmod 0755 /usr/local/bin/gavi-screen
 
 # ============================================================
 # 2. LÍMITE DE CPU
@@ -51,7 +84,7 @@ After=local-fs.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'if [ -f /sys/devices/system/cpu/intel_pstate/max_perf_pct ]; then echo 650000 > /sys/devices/system/cpu/intel_pstate/max_perf_pct; fi'
+ExecStart=/bin/sh -c 'if [ -f /sys/devices/system/cpu/intel_pstate/max_perf_pct ]; then echo 65 > /sys/devices/system/cpu/intel_pstate/max_perf_pct; fi'
 RemainAfterExit=yes
 
 [Install]
@@ -64,50 +97,17 @@ enable_svc gavi-cpu-limit.service
 # ============================================================
 enable_svc ssh.service
 
-# ============================================================
-# 4. CONTRASEÑA USUARIO LIVE
-# ============================================================
-cat > /usr/local/sbin/gavi-set-password.sh << 'EOF'
-#!/bin/bash
-for i in $(seq 1 30); do
-    for u in live ubuntu casper linuxlive-kiosk; do
-        if id "$u" >/dev/null 2>&1; then
-            echo "${u}:holakase" | chpasswd
-            passwd -u "$u" >/dev/null 2>&1 || true
-        fi
-    done
-    sleep 2
-done
-exit 0
-EOF
-chmod +x /usr/local/sbin/gavi-set-password.sh
-
-cat > /etc/systemd/system/gavi-set-password.service << 'EOF'
-[Unit]
-Description=Gavi Burger - password usuarios
-After=systemd-user-sessions.service
-Wants=systemd-user-sessions.service
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/gavi-set-password.sh
-RemainAfterExit=yes
-
-[Install]
-WantedBy=multi-user.target
-EOF
-enable_svc gavi-set-password.service
 
 # ============================================================
-# 5. AGENTE DE REINICIO (Pantalla 1)
+# 5. AGENTE DE REINICIO
 # ============================================================
 cat > /usr/local/bin/reboot-agent.py << 'PYEOF'
 #!/usr/bin/env python3
-import json, time, os, sys
+import json, time, os, sys, subprocess
 import urllib.request, urllib.parse
 
 API = "https://gaviburger.com/api.php"
-SCREEN = "Pantalla 1"
+SCREEN = subprocess.check_output(["/usr/local/bin/gavi-screen", "name"], text=True).strip()
 STATE_FILE = "/var/lib/reboot-agent-state"
 BOOT_FILE = "/var/lib/reboot-agent-boot"
 
@@ -133,15 +133,8 @@ def save(v):
 
 def force_reboot():
     log("=== INICIANDO SECUENCIA DE REINICIO ===")
-    os.system("sync"); os.system("sync")
-    try:
-        with open("/proc/sys/kernel/sysrq", "w") as f: f.write("1")
-    except Exception as e: log(f"Error habilitando sysrq: {e}")
-    try:
-        with open("/proc/sysrq-trigger", "w") as f: f.write("b")
-    except Exception as e: log(f"sysrq fallo: {e}")
-    time.sleep(3); os.system("reboot -f")
-    time.sleep(3); os.system("systemctl reboot -ff")
+    subprocess.run(["systemctl", "reboot", "-i"], check=True)
+
 
 boot_ts = str(int(time.time()))
 try:
@@ -200,10 +193,7 @@ EOF
 enable_svc reboot-agent.service
 
 # ============================================================
-# 6. VIGILANTE DE RED + SESIÓN SIEMPRE LIMPIA (sustituye a firefox-refresh)
-#    - Reinicia Firefox al recuperar internet (fix "no internet")
-#    - Borra sessionstore tras cada reinicio (fix "trouble getting pages back")
-#    - Refresco completo cada 2h
+# 6. REINICIO DEL KIOSCO AL RECUPERAR RED Y CADA DOS HORAS
 # ============================================================
 # Limpieza por si quedara el servicio viejo de alguna build anterior
 rm -f /etc/systemd/system/graphical.target.wants/firefox-refresh.service
@@ -211,43 +201,19 @@ rm -f /etc/systemd/system/firefox-refresh.service
 
 cat > /usr/local/bin/gavi-net-watchdog.sh << 'EOF'
 #!/bin/bash
-SITE="https://gaviburger.com/index.php?screen=Pantalla+1"
-FFBASE="/var/lib/linuxlive-kiosk/.var/app/org.mozilla.firefox/config/mozilla/firefox"
-last="down"
-counter=0
-
-# Borra TODO rastro de sesión para que Firefox arranque 100% limpio
-wipe_session() {
-    for d in "$FFBASE"/*.default*; do
-        [ -d "$d" ] || continue
-        rm -f "$d/sessionstore.jsonlz4"
-        rm -rf "$d/sessionstore-backups"
-        rm -f "$d/recovery.jsonlz4" "$d/recovery.baklz4"
-    done
-}
-
-restart_firefox() {
-    pkill -9 -f 'firefox-bin' 2>/dev/null
-    pkill -9 -f 'bwrap' 2>/dev/null
-    sleep 2
-    wipe_session   # clave: elimina la sesión "crasheada" antes del próximo arranque
-}
+SITE=$(/usr/local/bin/gavi-screen url) || exit 1
+last="unknown"
+next_refresh=$((SECONDS + 7200))
 
 while true; do
-    if curl -s -o /dev/null -m 6 "$SITE"; then net="up"; else net="down"; fi
+    if curl -fsS -o /dev/null -m 6 "$SITE"; then net=up; else net=down; fi
 
-    # La red ACABA de volver (o primer check con red) -> reinicio limpio
-    if [ "$net" = "up" ] && [ "$last" = "down" ]; then
-        echo "[watchdog] $(date '+%H:%M:%S')] Red recuperada -> reinicio limpio de Firefox"
-        restart_firefox
-    fi
-
-    # Refresco programado cada 2h (240 ciclos de 30s)
-    counter=$((counter+1))
-    if [ "$counter" -ge 240 ]; then
-        counter=0
-        echo "[watchdog] $(date '+%H:%M:%S')] Refresco 2h -> reinicio limpio de Firefox"
-        restart_firefox
+    if [ "$net" = up ] && { [ "$last" = down ] || [ "$SECONDS" -ge "$next_refresh" ]; }; then
+        if systemctl try-restart linuxlive-kiosk.service; then
+            next_refresh=$((SECONDS + 7200))
+        else
+            net=down
+        fi
     fi
 
     last="$net"
@@ -259,7 +225,8 @@ chmod +x /usr/local/bin/gavi-net-watchdog.sh
 cat > /etc/systemd/system/gavi-net-watchdog.service << 'EOF'
 [Unit]
 Description=Gavi network watchdog (sesion limpia + recovery de red)
-After=network-online.target graphical.target
+After=network-online.target linuxlive-kiosk.service
+Wants=network-online.target
 
 [Service]
 Type=simple
@@ -278,7 +245,6 @@ enable_svc gavi-net-watchdog.service multi-user.target
 cat > /usr/local/bin/keep-displays-1080p.sh << 'EOF'
 #!/bin/bash
 KUSER=linuxlive-kiosk
-SCREEN_NAME="Pantalla 1"
 
 get_rotation() {
     python3 -c '
@@ -292,20 +258,37 @@ try:
     elif o in ["invertida","180"]: print("180")
     elif o in ["izquierda","270"]: print("270")
     else: print("normal")
-except Exception: print("normal")
+except Exception: sys.exit(1)
 ' "$1"
 }
 
 while true; do
     PID=$(pgrep -u "$KUSER" -x cage | head -n1)
     if [ -n "$PID" ]; then
-        WLD=$(sudo tr '\0' '\n' < "/proc/$PID/environ" 2>/dev/null | awk -F= '/^WAYLAND_DISPLAY=/{print $2}')
-        XRD=$(sudo tr '\0' '\n' < "/proc/$PID/environ" 2>/dev/null | awk -F= '/^XDG_RUNTIME_DIR=/{print $2}')
-        [ -z "$WLD" ] && WLD=wayland-0
-        [ -z "$XRD" ] && XRD=/run/user/$(id -u "$KUSER")
-        ROTATION=$(get_rotation "$SCREEN_NAME")
-        sudo -u "$KUSER" env XDG_RUNTIME_DIR="$XRD" WAYLAND_DISPLAY="$WLD" wlr-randr --output HDMI-A-1 --mode 1920x1080 --pos 0,0 --transform "$ROTATION" 2>/dev/null || true
-        sudo -u "$KUSER" env XDG_RUNTIME_DIR="$XRD" WAYLAND_DISPLAY="$WLD" wlr-randr --output HDMI-A-2 --mode 1920x1080 --pos 0,0 --transform "$ROTATION" 2>/dev/null || true
+        XRD=/run/user/$(id -u "$KUSER")
+        for socket in "$XRD"/wayland-*; do
+            [ -S "$socket" ] || continue
+            WLD=${socket##*/}
+            break
+        done
+        if [ -z "${WLD:-}" ] || [ ! -S "$XRD/$WLD" ]; then
+            unset WLD
+            sleep 10
+            continue
+        fi
+        SCREEN_NAME=$(/usr/local/bin/gavi-screen name) || exit 1
+        if new_rotation=$(get_rotation "$SCREEN_NAME"); then
+            ROTATION=$new_rotation
+        fi
+        ROTATION=${ROTATION:-normal}
+        for connector in /sys/class/drm/card*-HDMI-A-*/status; do
+            [ -r "$connector" ] && read -r status < "$connector" && [ "$status" = connected ] || continue
+            output=${connector%/status}
+            output=${output#*/card}
+            output=${output#*-}
+            timeout 10s runuser -u "$KUSER" -- env XDG_RUNTIME_DIR="$XRD" WAYLAND_DISPLAY="$WLD" \
+                wlr-randr --output "$output" --mode 1920x1080 --pos 0,0 --transform "$ROTATION" || true
+        done
     fi
     sleep 60
 done
@@ -315,7 +298,7 @@ chmod +x /usr/local/bin/keep-displays-1080p.sh
 cat > /etc/systemd/system/keep-displays-1080p.service << 'EOF'
 [Unit]
 Description=Keep displays at 1080p with dynamic rotation (continuous)
-After=graphical.target
+After=linuxlive-kiosk.service
 
 [Service]
 Type=simple
@@ -328,78 +311,16 @@ WantedBy=graphical.target
 EOF
 enable_svc keep-displays-1080p.service graphical.target
 
-# ============================================================
-# 8. FIREFOX: SESIÓN SIEMPRE NUEVA + NUNCA MODO OFFLINE
-# ============================================================
-cat > /usr/local/sbin/clean-firefox-profile.sh << 'EOF'
-#!/bin/bash
-KUSER=linuxlive-kiosk
-FFBASE="/var/lib/$KUSER/.var/app/org.mozilla.firefox/config/mozilla/firefox"
-
-for i in $(seq 1 30); do
-    if [ -d "$FFBASE" ]; then break; fi
-    sleep 1
-done
-
-FFPROFILE=$(find "$FFBASE" -maxdepth 1 -type d -name "*.default*" 2>/dev/null | head -n1)
-[ -z "$FFPROFILE" ] && { mkdir -p "$FFBASE"; chown "$KUSER:$KUSER" "$FFBASE"; exit 0; }
-
-rm -f "$FFPROFILE"/sessionstore.jsonlz4
-rm -rf "$FFPROFILE"/sessionstore-backups
-rm -f "$FFPROFILE"/recovery.jsonlz4
-rm -f "$FFPROFILE"/recovery.baklz4
-
-cat > "$FFPROFILE/user.js" << 'USERJS'
-user_pref("network.manage-offline-status", false);
-user_pref("network.online", true);
-user_pref("browser.sessionstore.resume_from_crash", false);
-user_pref("browser.sessionstore.max_resumed_crashes", 0);
-user_pref("browser.sessionstore.resume_session_once", false);
-user_pref("browser.sessionstore.privacy_level", 2);
-user_pref("browser.sessionstore.interval", 600000);
-user_pref("browser.startup.page", 1);
-user_pref("browser.startup.homepage", "https://gaviburger.com/index.php?screen=Pantalla+1");
-user_pref("browser.sessionstore.max_tabs_undo", 0);
-user_pref("browser.sessionstore.max_windows_undo", 0);
-user_pref("toolkit.crashreporter.enabled", false);
-user_pref("browser.crashReports.unsubmittedCheck.autoSubmit2", false);
-user_pref("browser.crashReports.unsubmittedCheck.enabled", false);
-user_pref("browser.sessionstore.restore_on_demand", false);
-user_pref("browser.cache.disk.enable", false);
-user_pref("browser.cache.offline.enable", false);
-user_pref("browser.tabs.warnOnClose", false);
-user_pref("browser.tabs.warnOnCloseOtherTabs", false);
-user_pref("startup.homepage_override_url", "");
-user_pref("startup.homepage_welcome_url", "");
-user_pref("browser.startup.homepage_override.mstone", "ignore");
-USERJS
-
-chown "$KUSER:$KUSER" "$FFPROFILE/user.js" 2>/dev/null
-EOF
-chmod +x /usr/local/sbin/clean-firefox-profile.sh
-
-cat > /etc/systemd/system/clean-firefox-profile.service << 'EOF'
-[Unit]
-Description=Clean Firefox profile before kiosk starts
-Before=cage.service
-After=local-fs.target
-
+# Aplica la política antes del arranque inicial y de cada reinicio del kiosco.
+install -d /etc/systemd/system/linuxlive-kiosk.service.d
+cat > /etc/systemd/system/linuxlive-kiosk.service.d/10-gavi-firefox.conf << 'EOF'
 [Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/clean-firefox-profile.sh
-RemainAfterExit=yes
-
-[Install]
-WantedBy=graphical.target
+ExecStartPre=+/usr/local/bin/gavi-screen firefox
 EOF
-enable_svc clean-firefox-profile.service graphical.target
 
 # ============================================================
 # 9. SUPRIMIR PROMPT "REMOVE INSTALLATION MEDIUM" via drop-in
 # ============================================================
-mkdir -p /etc/sysctl.d
-echo "kernel.sysrq=1" > /etc/sysctl.d/99-gavi-sysrq.conf
-
 mkdir -p /etc/systemd/system/casper.service.d
 cat > /etc/systemd/system/casper.service.d/override.conf << 'EOF'
 [Service]
@@ -417,14 +338,6 @@ EOF
 # ============================================================
 # 10. WATCHDOG DE PANTALLA NEGRA (reinicia si se queda colgada)
 # ============================================================
-export DEBIAN_FRONTEND=noninteractive
-if ! command -v magick >/dev/null 2>&1 && ! command -v convert >/dev/null 2>&1; then
-    apt-get update || true
-    apt-get install -y --no-install-recommends imagemagick || true
-fi
-command -v grim  >/dev/null 2>&1 || apt-get install -y --no-install-recommends grim || true
-command -v gdbus >/dev/null 2>&1 || apt-get install -y --no-install-recommends libglib2.0-bin || true
-
 cat > /usr/local/bin/kiosk-watchdog.sh << 'WDEOF'
 #!/usr/bin/env bash
 # kiosk-watchdog: reinicia si la pantalla se queda del color "malo" (negro por defecto)
@@ -443,19 +356,23 @@ MIN_UPTIME="${MIN_UPTIME:-600}"
 SIMULAR="${SIMULAR:-0}"
 CADA="${CADA:-10}"
 [ "$CADA" -ge 1 ] 2>/dev/null || CADA=10
-LOG="${LOG:-/var/log/kiosk-watchdog.log}"
 MODO="${1:-loop}"
 
-DIR=/run/kiosk-watchdog; mkdir -p "$DIR" 2>/dev/null || { DIR=/tmp/kiosk-watchdog; mkdir -p "$DIR"; }
-touch "$LOG" 2>/dev/null || LOG=/tmp/kiosk-watchdog.log
-log(){ printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG"; printf '%s %s\n' "$(date '+%F %T')" "$*"; }
+DIR=$(mktemp -d /run/kiosk-watchdog.XXXXXXXX) || exit 1
+trap 'rm -rf -- "$DIR"' EXIT
+log(){ printf '%s %s\n' "$(date '+%F %T')" "$*"; }
 
 if command -v magick >/dev/null 2>&1; then IM=(magick); IMI=(magick import)
-elif command -v convert >/dev/null 2>&1; then IM=(convert); IMI=(convert)
+elif command -v convert >/dev/null 2>&1; then IM=(convert); IMI=(import)
 else log "FALTA ImageMagick"; exit 1; fi
 
 entorno(){
   local s t uid f d
+  if systemctl is-active --quiet linuxlive-kiosk.service && uid=$(id -u linuxlive-kiosk); then
+    STYPE=wayland
+    export XDG_RUNTIME_DIR="/run/user/$uid"
+    return 0
+  fi
   SID=""; STYPE=""
   for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do
     [ "$(loginctl show-session "$s" -p Remote --value 2>/dev/null)" = "no" ] || continue
@@ -467,7 +384,6 @@ entorno(){
   uid="$(loginctl show-session "$SID" -p User --value)"
   d="$(loginctl show-session "$SID" -p Display --value)"
   export XDG_RUNTIME_DIR="/run/user/$uid"
-  export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
   export DISPLAY="${d:-:0}"
   for f in "/run/user/$uid/gdm/Xauthority" /run/user/$uid/.mutter-Xwaylandauth.* "$HOME/.Xauthority"; do
     [ -r "$f" ] && export XAUTHORITY="$f" && break
@@ -476,17 +392,18 @@ entorno(){
 }
 
 captura(){
-  local OUT="$1"; rm -f "$OUT"
-  if [ "$STYPE" = "wayland" ]; then
-    command -v grim >/dev/null 2>&1 && grim "$OUT" >/dev/null 2>&1 && [ -s "$OUT" ] && return 0
-    command -v gdbus >/dev/null 2>&1 && gdbus call --session \
-      --dest org.gnome.Shell.Screenshot --object-path /org/gnome/Shell/Screenshot \
-      --method org.gnome.Shell.Screenshot.Screenshot false false "$OUT" >/dev/null 2>&1 && [ -s "$OUT" ] && return 0
-    command -v gnome-screenshot >/dev/null 2>&1 && gnome-screenshot -f "$OUT" >/dev/null 2>&1 && [ -s "$OUT" ] && return 0
-    command -v spectacle >/dev/null 2>&1 && spectacle -b -n -o "$OUT" >/dev/null 2>&1 && [ -s "$OUT" ] && return 0
+  local OUT="$1" socket
+  rm -f "$OUT"
+  if [ "$STYPE" = wayland ]; then
+    for socket in "$XDG_RUNTIME_DIR"/wayland-*; do
+      [ -S "$socket" ] || continue
+      WAYLAND_DISPLAY="${socket##*/}" timeout 20s grim "$OUT" >/dev/null 2>&1 && [ -s "$OUT" ] && return 0
+      rm -f "$OUT"
+    done
+    return 1
   fi
-  command -v scrot >/dev/null 2>&1 && scrot -o "$OUT" >/dev/null 2>&1 && [ -s "$OUT" ] && return 0
-  "${IMI[@]}" -window root "$OUT" >/dev/null 2>&1 && [ -s "$OUT" ] && return 0
+  timeout 20s scrot -o "$OUT" >/dev/null 2>&1 && [ -s "$OUT" ] && return 0
+  timeout 20s "${IMI[@]}" -window root "$OUT" >/dev/null 2>&1 && [ -s "$OUT" ] && return 0
   return 1
 }
 
@@ -540,7 +457,7 @@ while :; do
       else
         log "CONFIRMADO (${P1}% / ${P2}%) -> REINICIANDO"
         sync
-        systemctl reboot || reboot -f || echo b > /proc/sysrq-trigger
+        systemctl reboot -i
         sleep 120
       fi
     else
@@ -557,7 +474,8 @@ chmod +x /usr/local/bin/kiosk-watchdog.sh
 cat > /etc/systemd/system/kiosk-watchdog.service << 'EOF'
 [Unit]
 Description=Gavi Burger - watchdog de pantalla negra (reinicia si se queda colgada)
-StartLimitIntervalSec=0
+After=linuxlive-kiosk.service
+PartOf=linuxlive-kiosk.service
 
 [Service]
 Type=simple
@@ -573,9 +491,9 @@ Environment=GRACIA=240
 Environment=MIN_UPTIME=600
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=linuxlive-kiosk.service
 EOF
-enable_svc kiosk-watchdog.service
+enable_svc kiosk-watchdog.service linuxlive-kiosk.service
 
 echo "build.sh completado correctamente"
 exit 0
