@@ -175,6 +175,9 @@ def main():
             if policy.is_file():
                 data = json.loads(policy.read_text(encoding="utf-8"))
                 policies = data.setdefault("policies", {})
+                # Preserve the generated policy when it already targets this screen.
+                if policies.get("Homepage", {}).get("URL") == url:
+                    return
                 policies.setdefault("Preferences", {})["browser.sessionstore.resume_from_crash"] = {
                     "Value": False, "Status": "locked"
                 }
