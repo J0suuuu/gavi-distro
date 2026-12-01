@@ -21,6 +21,123 @@ if [ ! -e /etc/gavi/pantalla.txt ]; then
     printf '%s\n' 'Pantalla 1' > /etc/gavi/pantalla.txt
 fi
 
+# Importa la configuración del medio live en cada arranque.
+cat > /usr/local/bin/gavi-usb-config << 'PYEOF'
+#!/usr/bin/python3
+import os
+import re
+import stat
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+MEDIA = (Path("/cdrom"), Path("/run/live/medium"), Path("/isodevice"))
+RUNTIME = Path("/run/gavi")
+WIFI_PROFILE = Path("/run/NetworkManager/system-connections/gavi-usb.nmconnection")
+
+
+def read_line(path):
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("Se esperaba un archivo de texto normal")
+    with path.open(encoding="utf-8-sig") as file:
+        value = file.read(4097).rstrip("\r\n")
+    if not value.strip() or len(value) > 4096 or any(ord(char) < 32 for char in value):
+        raise ValueError("Se esperaba una sola línea de texto")
+    return value
+
+
+def write_file(path, content, mode):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            file.write(content)
+            file.flush()
+            temporary.chmod(mode)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def wifi_profile(ssid, password):
+    encoded_ssid = ssid.encode("utf-8")
+    if len(encoded_ssid) > 32:
+        raise ValueError("SSID demasiado largo")
+    if not (8 <= len(password.encode("utf-8")) <= 63 or re.fullmatch(r"[0-9a-fA-F]{64}", password)):
+        raise ValueError("Clave WPA fuera de rango")
+    ssid_bytes = "".join(f"{byte};" for byte in encoded_ssid)
+    psk = password.replace("\\", "\\\\").replace(" ", "\\s")
+    return f"""[connection]
+id=Gavi USB WiFi
+uuid=14d66ac8-549d-46c1-8c7c-de322dae0d1e
+type=wifi
+autoconnect=true
+autoconnect-priority=100
+
+[wifi]
+mode=infrastructure
+ssid={ssid_bytes}
+
+[wifi-security]
+key-mgmt=wpa-psk
+psk={psk}
+
+[ipv4]
+method=auto
+
+[ipv6]
+method=auto
+"""
+
+
+def main():
+    directory = next(
+        (medium / "gavi" for medium in MEDIA
+         if os.path.ismount(medium) and (medium / "gavi").is_dir()
+         and not (medium / "gavi").is_symlink()),
+        None,
+    )
+    if directory is None:
+        return
+
+    try:
+        screen = read_line(directory / "pantalla.txt").strip()
+        write_file(RUNTIME / "pantalla.txt", screen + "\n", 0o644)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        print("Gavi USB: revisa pantalla.txt; se usará la configuración local.")
+
+    try:
+        ssid = read_line(directory / "wifi-nombre.txt")
+        password = read_line(directory / "wifi-clave.txt")
+        write_file(WIFI_PROFILE, wifi_profile(ssid, password), 0o600)
+    except FileNotFoundError:
+        if (directory / "wifi-nombre.txt").exists() or (directory / "wifi-clave.txt").exists():
+            print("Gavi USB: configura los dos archivos de Wi-Fi.")
+    except (OSError, ValueError):
+        print("Gavi USB: revisa los archivos de Wi-Fi.")
+
+
+if __name__ == "__main__":
+    main()
+PYEOF
+chmod 0755 /usr/local/bin/gavi-usb-config
+
+cat > /etc/systemd/system/gavi-usb-config.service << 'EOF'
+[Unit]
+Description=Importa configuración Gavi del USB live
+After=local-fs.target
+Before=NetworkManager.service linuxlive-kiosk.service reboot-agent.service gavi-net-watchdog.service keep-displays-1080p.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/gavi-usb-config
+RemainAfterExit=yes
+EOF
+enable_svc gavi-usb-config.service NetworkManager.service
+enable_svc gavi-usb-config.service linuxlive-kiosk.service
+enable_svc gavi-usb-config.service reboot-agent.service
+
 cat > /usr/local/bin/gavi-screen << 'PYEOF'
 #!/usr/bin/python3
 import argparse
@@ -29,6 +146,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 SCREEN_PATH = Path("/etc/gavi/pantalla.txt")
+USB_SCREEN_PATH = Path("/run/gavi/pantalla.txt")
 HOME_URL = "https://gaviburger.com/index.php"
 
 def read_screen(path):
@@ -41,7 +159,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=("name", "url", "firefox"))
     args = parser.parse_args()
-    screen = read_screen(SCREEN_PATH)
+    try:
+        screen = read_screen(USB_SCREEN_PATH)
+    except FileNotFoundError:
+        screen = read_screen(SCREEN_PATH)
     url = f"{HOME_URL}?{urlencode({'screen': screen})}"
     if args.mode == "name":
         print(screen)
