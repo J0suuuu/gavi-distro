@@ -96,12 +96,36 @@ def main():
          and not (medium / "gavi").is_symlink()),
         None,
     )
-    if directory is None:
+    live = "boot=casper" in Path("/proc/cmdline").read_text().split()
+    if directory is not None:
+        apply_config(directory, live)
         return
+    if not live and not Path("/etc/gavi/imported").exists():
+        import subprocess
+        from tempfile import TemporaryDirectory
+        subprocess.run(["udevadm", "settle", "--timeout=10"])
+        for device in Path("/dev/disk/by-id").glob("usb-*"):
+            with TemporaryDirectory(dir="/run") as mount:
+                result = subprocess.run(["mount", "-o", "ro,nodev,nosuid,noexec", device, mount])
+                if result.returncode:
+                    continue
+                try:
+                    folder = Path(mount) / "gavi"
+                    if folder.is_dir() and not folder.is_symlink() and (folder / "pantalla.txt").is_file():
+                        apply_config(folder, False)
+                        return
+                finally:
+                    subprocess.run(["umount", mount], check=True)
 
+
+def apply_config(directory, live):
+    target = RUNTIME if live else Path("/etc/gavi")
+    profile = WIFI_PROFILE if live else Path("/etc/NetworkManager/system-connections") / WIFI_PROFILE.name
+    screen_ok = False
     try:
         screen = read_line(directory / "pantalla.txt").strip()
-        write_file(RUNTIME / "pantalla.txt", screen + "\n", 0o644)
+        write_file(target / "pantalla.txt", screen + "\n", 0o644)
+        screen_ok = True
     except FileNotFoundError:
         pass
     except (OSError, ValueError):
@@ -110,7 +134,9 @@ def main():
     try:
         ssid = read_line(directory / "wifi-nombre.txt")
         password = read_line(directory / "wifi-clave.txt")
-        write_file(WIFI_PROFILE, wifi_profile(ssid, password), 0o600)
+        write_file(profile, wifi_profile(ssid, password), 0o600)
+        if screen_ok and not live:
+            write_file(target / "imported", "ok\n", 0o600)
     except FileNotFoundError:
         if (directory / "wifi-nombre.txt").exists() or (directory / "wifi-clave.txt").exists():
             print("Gavi USB: configura los dos archivos de Wi-Fi.")
@@ -126,7 +152,7 @@ chmod 0755 /usr/local/bin/gavi-usb-config
 cat > /etc/systemd/system/gavi-usb-config.service << 'EOF'
 [Unit]
 Description=Importa configuración Gavi del USB live
-After=local-fs.target
+After=local-fs.target systemd-udevd.service
 Before=NetworkManager.service linuxlive-kiosk.service reboot-agent.service gavi-net-watchdog.service keep-displays-1080p.service
 
 [Service]
@@ -175,9 +201,6 @@ def main():
             if policy.is_file():
                 data = json.loads(policy.read_text(encoding="utf-8"))
                 policies = data.setdefault("policies", {})
-                # Preserve the generated policy when it already targets this screen.
-                if policies.get("Homepage", {}).get("URL") == url:
-                    return
                 policies.setdefault("Preferences", {})["browser.sessionstore.resume_from_crash"] = {
                     "Value": False, "Status": "locked"
                 }
