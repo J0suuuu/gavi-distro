@@ -34,6 +34,11 @@ packages:
   - ca-certificates    # HTTPS de gaviburger.com en python/urllib
   - procps             # pgrep
 
+files:
+  - {src: gavi/pantalla.txt, dest: /usr/share/gavi/defaults/pantalla.txt}
+  - {src: gavi/wifi-nombre.txt, dest: /usr/share/gavi/defaults/wifi-nombre.txt}
+  - {src: gavi/wifi-clave.txt, dest: /usr/share/gavi/defaults/wifi-clave.txt}
+
 scripts:
   build:
     - scripts/build.sh
