@@ -72,6 +72,7 @@ uuid=14d66ac8-549d-46c1-8c7c-de322dae0d1e
 type=wifi
 autoconnect=true
 autoconnect-priority=100
+autoconnect-retries=0
 
 [wifi]
 mode=infrastructure
@@ -100,7 +101,9 @@ def main():
     if directory is not None:
         apply_config(directory, live)
         return
-    if not live and not Path("/etc/gavi/imported").exists():
+    if not live and Path("/etc/gavi/imported").exists():
+        return
+    if not live:
         import subprocess
         from tempfile import TemporaryDirectory
         subprocess.run(["udevadm", "settle", "--timeout=10"])
@@ -117,13 +120,22 @@ def main():
                 finally:
                     subprocess.run(["umount", mount], check=True)
 
+    defaults = Path("/usr/share/gavi/defaults")
+    if defaults.is_dir() and (live or not Path("/etc/NetworkManager/system-connections/gavi-usb.nmconnection").exists()):
+        apply_config(defaults, live)
 
 def apply_config(directory, live):
+    print(f"Gavi: configuración desde {directory}")
+    defaults = Path("/usr/share/gavi/defaults")
+    def supplied(name):
+        path = directory / name
+        return path.exists() and path.lstat().st_size > 0
     target = RUNTIME if live else Path("/etc/gavi")
     profile = WIFI_PROFILE if live else Path("/etc/NetworkManager/system-connections") / WIFI_PROFILE.name
     screen_ok = False
     try:
-        screen = read_line(directory / "pantalla.txt").strip()
+        source = directory if supplied("pantalla.txt") else defaults
+        screen = read_line(source / "pantalla.txt").strip()
         write_file(target / "pantalla.txt", screen + "\n", 0o644)
         screen_ok = True
     except FileNotFoundError:
@@ -132,10 +144,12 @@ def apply_config(directory, live):
         print("Gavi USB: revisa pantalla.txt; se usará la configuración local.")
 
     try:
-        ssid = read_line(directory / "wifi-nombre.txt")
-        password = read_line(directory / "wifi-clave.txt")
+        source = directory if supplied("wifi-nombre.txt") or supplied("wifi-clave.txt") else defaults
+        ssid = read_line(source / "wifi-nombre.txt")
+        password = read_line(source / "wifi-clave.txt")
         write_file(profile, wifi_profile(ssid, password), 0o600)
-        if screen_ok and not live:
+        print("Gavi: perfil Wi-Fi preparado para NetworkManager")
+        if screen_ok and not live and directory != defaults:
             write_file(target / "imported", "ok\n", 0o600)
     except FileNotFoundError:
         if (directory / "wifi-nombre.txt").exists() or (directory / "wifi-clave.txt").exists():
