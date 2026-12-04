@@ -262,7 +262,7 @@ def log(m): print(f"[reboot-agent] {m}", flush=True)
 
 def api(action):
     q = urllib.parse.urlencode({"action": action, "screen": SCREEN})
-    req = urllib.request.Request(API + "?" + q, headers={"User-Agent": "RebootAgent/1.0"})
+    req = urllib.request.Request(API + "?" + q + "&_=" + str(time.time_ns()), headers={"User-Agent": "RebootAgent/1.0", "Cache-Control": "no-cache"})
     with urllib.request.urlopen(req, timeout=15) as r:
         return json.loads(r.read().decode())
 
@@ -280,7 +280,7 @@ def save(v):
 
 def force_reboot():
     log("=== INICIANDO SECUENCIA DE REINICIO ===")
-    subprocess.run(["systemctl", "reboot", "-i"], check=True)
+    subprocess.run(["systemd-run", "--on-active=7s", "systemctl", "reboot", "-i"], check=True)
 
 
 boot_ts = str(int(time.time()))
@@ -294,28 +294,26 @@ try:
     except Exception: pass
 except Exception: pass
 
-for i in range(30):
-    try:
-        api("ping_reboot"); log("Red disponible"); break
-    except Exception:
-        log(f"Esperando red... ({i+1}/30)"); time.sleep(2)
-
 log(f"Arrancando agente para pantalla: '{SCREEN}'")
 while True:
     try:
-        api("ping_reboot")
+        try:
+            api("ping_reboot")
+        except Exception as exc:
+            log(f"Ping fallido: {exc}")
         s = api("get_reboot")
         pend = s.get("pending", False); rat = s.get("requested_at")
         log(f"Estado API -> pending={pend}, requested_at={rat}")
         if pend and rat and str(rat) != str(last()):
             log(f"¡NUEVA ORDEN! ({rat}). Cancelando y reiniciando...")
+            force_reboot()
             save(rat)
             try:
                 q = urllib.parse.urlencode({"action": "cancel_reboot", "screen": SCREEN})
-                req = urllib.request.Request(API + "?" + q, headers={"User-Agent": "RebootAgent/1.0"})
+                req = urllib.request.Request(API + "?" + q + "&_=" + str(time.time_ns()), headers={"User-Agent": "RebootAgent/1.0", "Cache-Control": "no-cache"})
                 with urllib.request.urlopen(req, timeout=5) as r: log(f"cancel_reboot: {r.read().decode()}")
             except Exception as e: log(f"Error cancelando: {e}")
-            time.sleep(2); force_reboot(); sys.exit(0)
+            time.sleep(30)
     except Exception as e:
         log(f"error de conexion: {e}")
     time.sleep(5)
@@ -389,6 +387,34 @@ enable_svc gavi-net-watchdog.service multi-user.target
 # ============================================================
 # 7. PANTALLAS 1080p + ROTACIÓN DINÁMICA DESDE JSON (CADA 60s)
 # ============================================================
+cat > /usr/local/bin/gavi-mutter.py << 'PYEOF'
+import sys
+from gi.repository import Gio, GLib
+
+rotation = {"normal": 0, "90": 1, "180": 2, "270": 3}[sys.argv[1]]
+name = "org.gnome.Mutter.DisplayConfig"
+bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+def call(method, args):
+    return bus.call_sync(name, "/org/gnome/Mutter/DisplayConfig", name,
+                         method, args, None, Gio.DBusCallFlags.NONE, 10000, None).unpack()
+
+serial, monitors, logical, props = call("GetCurrentState", None)
+modes = {spec[0]: next((m for m in available if m[-1].get("is-current")), None)
+         for spec, available, _ in monitors}
+if any(group[3] != rotation for group in logical):
+    layout = []
+    x = 0
+    for _, _, scale, _, primary, specs, _ in sorted(logical, key=lambda g: g[:2]):
+        outputs = [(spec[0], modes[spec[0]][0], {}) for spec in specs]
+        layout.append((x, 0, scale, rotation, primary, outputs))
+        mode = modes[specs[0][0]]
+        width = mode[2] if rotation % 2 else mode[1]
+        x += round(width / scale) if props.get("layout-mode", 1) == 1 else width
+    call("ApplyMonitorsConfig", GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})",
+                                             (serial, 1, layout, {})))
+PYEOF
+
 cat > /usr/local/bin/keep-displays-1080p.sh << 'EOF'
 #!/bin/bash
 KUSER=linuxlive-kiosk
@@ -400,18 +426,19 @@ screen_name = sys.argv[1] if len(sys.argv) > 1 else "default"
 try:
     with urllib.request.urlopen("https://gaviburger.com/orientacion.json", timeout=5) as r:
         data = json.loads(r.read().decode())
-    o = data.get(screen_name, data.get("default", "normal")).lower().strip()
-    if o in ["vertical","derecha","90"]: print("90")
+    data = {k.strip().casefold(): v for k, v in data.items()}
+    o = data.get(screen_name.strip().casefold(), data.get("default", "normal")).lower().strip()
+    if o in ["vertical","90"]: print("90")
     elif o in ["invertida","180"]: print("180")
-    elif o in ["izquierda","270"]: print("270")
+    elif o in ["izquierda"]: print("90")
+    elif o in ["derecha","270"]: print("270")
     else: print("normal")
-except Exception: sys.exit(1)
+except Exception as exc: sys.exit(str(exc))
 ' "$1"
 }
 
 while true; do
-    PID=$(pgrep -u "$KUSER" -x cage | head -n1)
-    if [ -n "$PID" ]; then
+    if id "$KUSER" >/dev/null 2>&1; then
         XRD=/run/user/$(id -u "$KUSER")
         for socket in "$XRD"/wayland-*; do
             [ -S "$socket" ] || continue
@@ -427,14 +454,25 @@ while true; do
         if new_rotation=$(get_rotation "$SCREEN_NAME"); then
             ROTATION=$new_rotation
         fi
-        ROTATION=${ROTATION:-normal}
+        if [ -z "${ROTATION:-}" ]; then
+            sleep 10
+            continue
+        fi
+        echo "$SCREEN_NAME: rotación $ROTATION"
+        if pgrep -u "$KUSER" -x gnome-shell >/dev/null; then
+            runuser -u "$KUSER" -- env XDG_RUNTIME_DIR="$XRD" DBUS_SESSION_BUS_ADDRESS="unix:path=$XRD/bus" /usr/bin/python3 /usr/local/bin/gavi-mutter.py "$ROTATION"
+            sleep 60
+            continue
+        fi
         for connector in /sys/class/drm/card*-HDMI-A-*/status; do
             [ -r "$connector" ] && read -r status < "$connector" && [ "$status" = connected ] || continue
             output=${connector%/status}
             output=${output#*/card}
             output=${output#*-}
             timeout 10s runuser -u "$KUSER" -- env XDG_RUNTIME_DIR="$XRD" WAYLAND_DISPLAY="$WLD" \
-                wlr-randr --output "$output" --mode 1920x1080 --pos 0,0 --transform "$ROTATION" || true
+                wlr-randr --output "$output" --mode 1920x1080 --pos 0,0 --transform "$ROTATION" ||
+                timeout 10s runuser -u "$KUSER" -- env XDG_RUNTIME_DIR="$XRD" WAYLAND_DISPLAY="$WLD" \
+                    wlr-randr --output "$output" --transform "$ROTATION"
         done
     fi
     sleep 60
