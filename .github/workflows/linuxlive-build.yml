@@ -255,7 +255,10 @@ jobs:
               raise SystemExit("Unexpected Ubuntu Containerfile layout")
           setup = (
               "COPY ubuntu-build-ca.crt /tmp/ubuntu-build-ca.crt\n"
-              "RUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources && "
+              "RUN cp /etc/apt/sources.list.d/ubuntu.sources /tmp/ubuntu.sources && "
+              "sed -i -e 's|http://|https://|g' "
+              "-e 's|https://security.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' "
+              "/etc/apt/sources.list.d/ubuntu.sources && "
               "printf '%s\\n' 'Acquire::https::CaInfo \"/tmp/ubuntu-build-ca.crt\";' "
               "'Acquire::https::No-Cache \"true\";' 'APT::Update::Error-Mode \"any\";' "
               "> /etc/apt/apt.conf.d/99-gavi-build\n"
@@ -269,7 +272,10 @@ jobs:
           later = later.replace("apt-get update;", ":;")
           packages = first + "apt-get update;" + later
           packages = packages.replace("rm -rf /var/lib/apt/lists/*", ":")
-          cleanup = "RUN rm -rf /var/lib/apt/lists/* /tmp/ubuntu-build-ca.crt /etc/apt/apt.conf.d/99-gavi-build\n\n"
+          cleanup = (
+              "RUN mv /tmp/ubuntu.sources /etc/apt/sources.list.d/ubuntu.sources && "
+              "rm -rf /var/lib/apt/lists/* /tmp/ubuntu-build-ca.crt /etc/apt/apt.conf.d/99-gavi-build\n\n"
+          )
           stages[4] = setup + packages + cleanup + marker + rest
           path.write_text("".join(stages))
           PY
