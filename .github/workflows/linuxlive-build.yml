@@ -1,0 +1,456 @@
+# Basado en Eric-Ness/linuxlive v0.9.4, con un ajuste para los índices APT de Ubuntu.
+# Builds one distro spec into a live ISO, boots it in QEMU in five firmware and
+# media modes, and checks the result against the spec. Any repository can call
+# it; the template repository Eric-Ness/linuxlive-distro does:
+#
+#   jobs:
+#     build:
+#       permissions:
+#         contents: read
+#         packages: write
+#       uses: Eric-Ness/linuxlive/.github/workflows/build.yml@v0.9.4
+#       with:
+#         publish-image: true
+#
+# Fedora-based ISOs install by pulling their bootc image from ghcr.io, so they
+# are installable only when the caller publishes it (publish-image with
+# packages: write). Ubuntu-based ISOs install from the ISO and ignore both.
+#
+# The calling repository holds the spec and its art. The pipeline itself is
+# checked out from linuxlive-repository at linuxlive-ref, which defaults to the
+# release this file belongs to, so a caller pinned to a tag gets that tag's
+# pipeline. linuxlive's own CI (spike.yml) passes its own commit instead.
+#
+# A spec's arches (amd64 by default; arm64 for virtual machines on
+# Apple-silicon Macs) each get a build: amd64's job is "build", arm64's "build
+# arm64", on GitHub's arm64 runners, whose names, artifacts and image gain
+# "-arm64". Those runners have no KVM, so arm64 ISOs are boot-tested emulated:
+# slower, in UEFI modes only (ARM has no BIOS).
+#
+# Artifacts: results-<name> (logs, screenshots and result.json files, which
+# `python -m linuxlive verify-results` re-checks) and, with keep-iso,
+# iso-<name> (the ISO, its SHA-256 and its package list).
+name: build
+
+on:
+  workflow_call:
+    inputs:
+      spec:
+        description: Path of the spec file in the calling repository
+        type: string
+        default: linuxlive.yaml
+      name:
+        description: Base name for the ISO and artifacts (default the spec's id)
+        type: string
+        default: ""
+      keep-iso:
+        description: Upload the ISO as an artifact
+        type: boolean
+        default: true
+      publish-image:
+        description: >-
+          Fedora bases: publish the bootc image to ghcr.io (the caller grants
+          packages: write), which makes the ISO installable and lets installed
+          systems update. Tagged run-<id>, and :latest once the build is verified.
+        type: boolean
+        default: false
+      iso-retention-days:
+        description: Days to keep the ISO artifact
+        type: number
+        default: 7
+      linuxlive-repository:
+        description: Repository the pipeline is checked out from
+        type: string
+        default: Eric-Ness/linuxlive
+      linuxlive-ref:
+        description: Pipeline version to build with (a tag, branch or commit)
+        type: string
+        # Changed with each release; tests/test_workflows.py checks it matches pyproject.toml.
+        default: v0.9.4
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  arches:
+    runs-on: ubuntu-24.04
+    outputs:
+      arches: ${{ steps.read.outputs.arches }}
+    steps:
+      # Step names differ from the build's own, which linuxlive.com's build page follows.
+      - name: Fetch the distro
+        uses: actions/checkout@v7
+        with:
+          path: distro
+          persist-credentials: false
+      - name: Fetch linuxlive
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.linuxlive-repository }}
+          ref: ${{ inputs.linuxlive-ref }}
+          path: linuxlive
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -r linuxlive/requirements.txt
+      - name: Read its architectures
+        id: read
+        env:
+          PYTHONPATH: linuxlive
+          SPEC: distro/${{ inputs.spec }}
+        run: |
+          python -m linuxlive validate "$SPEC"
+          python -c 'import json, os; from linuxlive.spec import load_spec; print("arches=" + json.dumps(list(load_spec(os.environ["SPEC"]).arches)))' >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
+  build:
+    needs: arches
+    # amd64's job keeps the name it always had.
+    name: ${{ matrix.arch == 'amd64' && 'build' || format('build {0}', matrix.arch) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.arches.outputs.arches) }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    # Emulated ARM boots are slow; 360 is GitHub's most for a hosted runner.
+    timeout-minutes: ${{ matrix.arch == 'arm64' && 360 || 340 }}
+    # No permissions of its own: it has the caller's (contents: read, and
+    # packages: write when it publishes the image).
+    env:
+      # The pipeline runs from its checkout; the spec comes from the caller's.
+      PYTHONPATH: ${{ github.workspace }}/linuxlive
+      SPEC: distro/${{ inputs.spec }}
+      RESULTS: build/results
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Check out the distro
+        uses: actions/checkout@v7
+        with:
+          path: distro
+          persist-credentials: false
+
+      - name: Check out linuxlive
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.linuxlive-repository }}
+          ref: ${{ inputs.linuxlive-ref }}
+          path: linuxlive
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -r linuxlive/requirements.txt
+
+      - name: Check the spec
+        env:
+          NAME_INPUT: ${{ inputs.name }}
+          SPEC_INPUT: ${{ inputs.spec }}
+          PUBLISH_IMAGE: ${{ inputs.publish-image }}
+          LINUXLIVE_REPOSITORY: ${{ inputs.linuxlive-repository }}
+          LINUXLIVE_REF: ${{ inputs.linuxlive-ref }}
+        run: |
+          # --online: Flathub's API confirms the spec's flathub apps (for every arch) before anything is built.
+          python -m linuxlive validate --online "$SPEC"
+          mkdir -p "$RESULTS"
+          # Names come from the spec, so pass them on through files, never through the shell.
+          python - <<'PY'
+          import json, os, re, subprocess
+          from linuxlive.spec import load_spec
+
+          spec = load_spec(os.environ["SPEC"])
+          name = os.environ["NAME_INPUT"] or spec.id
+          arch = os.environ["ARCH"]
+          if arch != "amd64":
+              name = f"{name}-{arch}"
+          if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
+              raise SystemExit(f"name {name!r}: use letters, digits, dots, dashes and underscores")
+          pipeline = subprocess.run(["git", "-C", "linuxlive", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+          # Which build of the spec's version this is: the date and the run's number,
+          # as os-release's BUILD_ID, so a monthly rebuild of one version stands apart.
+          import time
+          build_id = f"{time.strftime('%Y.%m.%d', time.gmtime())}.{os.environ['GITHUB_RUN_NUMBER']}"
+          meta = {
+              "commit": os.environ["GITHUB_SHA"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "build_id": build_id,
+              "base": spec.base,
+              "arch": arch,
+              "spec": os.environ["SPEC_INPUT"],
+              "linuxlive": {"repository": os.environ["LINUXLIVE_REPOSITORY"], "ref": os.environ["LINUXLIVE_REF"], "commit": pipeline},
+          }
+          # Fedora's installed systems update from this image (publish-image).
+          registry = f"ghcr.io/{os.environ['GITHUB_REPOSITORY'].lower()}/{name.lower()}"
+          if os.environ["PUBLISH_IMAGE"] == "true" and spec.base == "fedora":
+              meta["image"] = f"{registry}:latest"
+          with open(os.path.join(os.environ["RESULTS"], "meta.json"), "w") as f:
+              json.dump(meta, f, indent=2)
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"NAME={name}\nIMAGE=localhost/linuxlive-{name.lower()}:ci\nISO=build/{name}.iso\nREGISTRY_IMAGE={registry}\n")
+              env.write(f"PUBLISH={'1' if 'image' in meta else ''}\n")
+              env.write(f"BUILD_ID={build_id}\n")
+          print(f"Building {spec.name} {spec.version} ({spec.base}, {spec.desktop}, {arch}) as {name}, with linuxlive {pipeline[:12]}")
+          PY
+          cat "$RESULTS/meta.json"
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune --all --force > /dev/null || true
+          df -h /
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          if [ "$ARCH" = arm64 ]; then
+            # UEFI only (AAVMF); no BIOS GRUB to build.
+            sudo apt-get install -y --no-install-recommends \
+              qemu-system-arm qemu-efi-aarch64 qemu-utils squashfs-tools xorriso mtools dosfstools skopeo
+            qemu-system-aarch64 --version | head -n 1
+          else
+            sudo apt-get install -y --no-install-recommends \
+              qemu-system-x86 qemu-utils ovmf squashfs-tools xorriso grub-pc-bin grub-common mtools dosfstools skopeo
+            qemu-system-x86_64 --version | head -n 1
+          fi
+          podman --version
+          nproc; free -g
+
+      - name: Enable KVM
+        run: |
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+              | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+            ls -l /dev/kvm
+          else
+            echo "::warning::No /dev/kvm on this runner; QEMU will emulate the CPU, which is slow"
+          fi
+
+      - name: Compile spec
+        run: |
+          python -m linuxlive compile "$SPEC" -o build/ctx --arch "$ARCH"
+          if [ -n "$PUBLISH" ]; then
+            # Where the installer installs from and installed systems update from.
+            printf 'LL_IMAGE_REF=%s:latest\n' "$REGISTRY_IMAGE" > build/ctx/rootfs/usr/lib/linuxlive/image.env
+          fi
+
+      - name: Stabilize Ubuntu package indexes
+        run: |
+          cp /etc/ssl/certs/ca-certificates.crt build/ctx/ubuntu-build-ca.crt
+          python - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path("build/ctx/Containerfile")
+          text = path.read_text()
+          # Separate build stages each need a fresh index. Within the distro
+          # stage, use one index so related packages resolve to the same version.
+          stages = re.split(r"(?m)^(FROM .+\n)", text)
+          if len(stages) != 5:
+              raise SystemExit("Unexpected Ubuntu Containerfile layout")
+          setup = (
+              "COPY ubuntu-build-ca.crt /tmp/ubuntu-build-ca.crt\n"
+              "RUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources && "
+              "printf '%s\\n' 'Acquire::https::CaInfo \"/tmp/ubuntu-build-ca.crt\";' "
+              "'Acquire::https::No-Cache \"true\";' 'APT::Update::Error-Mode \"any\";' "
+              "> /etc/apt/apt.conf.d/99-gavi-build\n"
+          )
+          stages[2] = setup + stages[2]
+          distro = stages[4]
+          packages, marker, rest = distro.partition("# Branding and linuxlive's boot check.")
+          if not marker or packages.count("apt-get update;") < 2:
+              raise SystemExit("Unexpected Ubuntu package installation steps")
+          first, _, later = packages.partition("apt-get update;")
+          later = later.replace("apt-get update;", ":;")
+          packages = first + "apt-get update;" + later
+          packages = packages.replace("rm -rf /var/lib/apt/lists/*", ":")
+          cleanup = "RUN rm -rf /var/lib/apt/lists/* /tmp/ubuntu-build-ca.crt /etc/apt/apt.conf.d/99-gavi-build\n\n"
+          stages[4] = setup + packages + cleanup + marker + rest
+          path.write_text("".join(stages))
+          PY
+
+      # Anonymous pulls are rationed per IP, and GitHub's runners share their
+      # IPs, so a registry can refuse (toomanyrequests) whatever we do. Docker's
+      # official images are on Amazon's mirror and Docker Hub with the same
+      # digest: try one, then the other, a few rounds, and give the build the
+      # image under the name its Containerfile uses.
+      - name: Pull the base image
+        run: |
+          base=$(python -c "import json; print(json.load(open('build/ctx/linuxlive.json'))['base_image'])")
+          case "$base" in
+            public.ecr.aws/docker/library/*) sources="$base docker.io/library/${base#public.ecr.aws/docker/library/}" ;;
+            docker.io/library/*) sources="$base public.ecr.aws/docker/library/${base#docker.io/library/}" ;;
+            *) sources="$base" ;;
+          esac
+          for round in 1 2 3; do
+            for src in $sources; do
+              # (No --retry: the runner's podman 4.9 has none; the rounds retry.)
+              if sudo podman pull "$src"; then
+                [ "$src" = "$base" ] || sudo podman tag "$src" "$base"
+                echo "base image $base from $src"
+                exit 0
+              fi
+            done
+            echo "::warning::no registry gave $base (round $round); waiting $((round * 60)) s"
+            sleep $((round * 60))
+          done
+          echo "::error::could not pull $base from any of: $sources"
+          exit 1
+
+      - name: Build image
+        run: |
+          sudo podman build --pull=never --tag "$IMAGE" --build-arg "LL_BUILD_ID=$BUILD_ID" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" build/ctx
+
+      - name: Publish the image for this run
+        if: env.PUBLISH != ''
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          # Before the ISO is made, which deletes the local image to save disk.
+          sudo podman push --creds "$GITHUB_ACTOR:$TOKEN" "$IMAGE" "docker://$REGISTRY_IMAGE:run-$GITHUB_RUN_ID"
+          echo "Image: $REGISTRY_IMAGE:run-$GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Assemble ISO
+        run: |
+          sudo LL_SQUASHFS_LEVEL=9 LL_RMI_AFTER=1 bash linuxlive/scripts/assemble-iso.sh build/ctx "$IMAGE" "$ISO"
+          sudo chown "$(id -u):$(id -g)" "$ISO" "$ISO.sha256" "$ISO.packages"
+          df -h /
+
+      - name: Inspect ISO
+        run: |
+          python -m linuxlive inspect-iso "$ISO" --json "$RESULTS/iso.json" > /dev/null
+          cat "$RESULTS/iso.json"
+
+      - name: Boot tests
+        run: |
+          python linuxlive/scripts/boottest.py --arch "$ARCH" --iso "$ISO" --mode uefi-usb --session --out "$RESULTS/modes/uefi-usb" || true
+          # If the first boot never reached userspace the rest will not either;
+          # skip them rather than spend hours timing out. ARM has no BIOS.
+          modes="uefi-sb-cd uefi-cd bios-cd bios-usb"
+          if [ "$ARCH" = arm64 ]; then modes="uefi-sb-cd uefi-cd"; fi
+          if grep -q LINUXLIVE_BOOTCHECK_START "$RESULTS/modes/uefi-usb/serial.log" 2>/dev/null; then
+            for mode in $modes; do
+              python linuxlive/scripts/boottest.py --arch "$ARCH" --iso "$ISO" --mode "$mode" --out "$RESULTS/modes/$mode" || true
+            done
+          else
+            echo "::error::The first boot never reached userspace; skipped the other boot modes"
+          fi
+
+      - name: Persistence test
+        run: |
+          # Only for specs with persistence (Ubuntu): a stick with room after the
+          # ISO, booted twice. casper makes the "writable" partition on the
+          # first boot; the second must find what the first saved.
+          if ! python -c 'import json, sys; sys.exit(0 if json.load(open("build/ctx/linuxlive.json"))["iso"].get("persistence") else 1)'; then
+            echo "No persistence in this spec; skipped" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! grep -q LINUXLIVE_SESSION_READY "$RESULTS/modes/uefi-usb/serial.log" 2>/dev/null; then
+            echo "::error::The live session never came up; skipped the persistence test"
+            exit 0
+          fi
+          cp --sparse=always "$ISO" build/stick.img
+          truncate -s 8G build/stick.img
+          python linuxlive/scripts/boottest.py --arch "$ARCH" --iso "$ISO" --mode persist-1 --disk build/stick.img --session --out "$RESULTS/modes/persist-1" || true
+          python linuxlive/scripts/boottest.py --arch "$ARCH" --iso "$ISO" --mode persist-2 --disk build/stick.img --session --out "$RESULTS/modes/persist-2" || true
+          rm -f build/stick.img
+
+      - name: Install test
+        run: |
+          # Fedora (liveos) installs from the published image, so only when there is one.
+          extra=()
+          if ! grep -q '^LL_LIVE_LAYOUT=casper' build/ctx/iso.env; then
+            if [ -z "$PUBLISH" ]; then
+              echo "No image published (publish-image is off); skipped the install test" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            extra=(--autoinstall-image "$REGISTRY_IMAGE:run-$GITHUB_RUN_ID")
+          fi
+          if ! grep -q LINUXLIVE_SESSION_READY "$RESULTS/modes/uefi-usb/serial.log" 2>/dev/null; then
+            echo "::error::The live session never came up; skipped the install test"
+            exit 0
+          fi
+          # Big enough for large distros (a GIS workstation needs over 20 GB);
+          # qcow2 only takes the space the install writes.
+          # A spec that asks for automatic login is installed with its own default,
+          # so the installed disk reaching the desktop proves the setting.
+          if python -c 'import json, sys; sys.exit(0 if json.load(open("build/ctx/linuxlive.json")).get("settings", {}).get("autologin") else 1)'; then
+            extra+=(--autoinstall-autologin spec)
+          fi
+          qemu-img create -f qcow2 build/disk.qcow2 64G
+          python linuxlive/scripts/boottest.py --arch "$ARCH" --iso "$ISO" --mode install --disk build/disk.qcow2 "${extra[@]}" --out "$RESULTS/modes/install" || true
+          if grep -q LINUXLIVE_INSTALLED "$RESULTS/modes/install/serial.log" 2>/dev/null; then
+            python linuxlive/scripts/boottest.py --arch "$ARCH" --iso "$ISO" --mode installed-uefi-sb --disk build/disk.qcow2 --session --out "$RESULTS/modes/installed-uefi-sb" || true
+            if [ "$ARCH" != arm64 ]; then
+              python linuxlive/scripts/boottest.py --arch "$ARCH" --iso "$ISO" --mode installed-bios --disk build/disk.qcow2 --out "$RESULTS/modes/installed-bios" || true
+            fi
+          fi
+          rm -f build/disk.qcow2
+
+      - name: Verify
+        run: python -m linuxlive verify-results --spec "$SPEC" --results "$RESULTS" --expect-commit "$GITHUB_SHA" | tee build/verify.txt
+
+      - name: Publish the image as latest
+        # Only a verified build: installed systems update to :latest.
+        if: success() && env.PUBLISH != ''
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          skopeo copy --all --src-creds "$GITHUB_ACTOR:$TOKEN" --dest-creds "$GITHUB_ACTOR:$TOKEN" \
+            "docker://$REGISTRY_IMAGE:run-$GITHUB_RUN_ID" "docker://$REGISTRY_IMAGE:latest"
+          echo "Installed systems now update to $REGISTRY_IMAGE:latest (run $GITHUB_RUN_ID)." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Summary
+        if: always()
+        env:
+          KEEP_ISO: ${{ inputs.keep-iso }}
+          RETENTION: ${{ inputs.iso-retention-days }}
+        run: |
+          {
+            echo "## linuxlive build: ${NAME:-not started}"
+            if [ -f build/verify.txt ] && grep -q '^VERIFY OK' build/verify.txt; then
+              echo "Built, booted and verified ($ARCH): $(tail -n 1 build/verify.txt)."
+            else
+              echo "The build or a check failed. Open the failed step above for the reason."
+            fi
+            if [ -f "${ISO:-none}" ] && [ "$KEEP_ISO" = "true" ]; then
+              echo
+              echo "Download **iso-$NAME** under Artifacts below (kept $RETENTION days). It holds the ISO, its SHA-256 and its package list."
+            fi
+            if [ -f build/verify.txt ]; then
+              echo
+              echo '<details><summary>Every check</summary>'
+              echo
+              echo '```'
+              cat build/verify.txt
+              echo '```'
+              echo '</details>'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always() && env.NAME != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: results-${{ env.NAME }}
+          path: build/results
+          retention-days: 14
+
+      - name: Upload ISO
+        if: always() && inputs.keep-iso && env.NAME != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: iso-${{ env.NAME }}
+          path: |
+            build/*.iso
+            build/*.iso.sha256
+            build/*.iso.packages
+          retention-days: ${{ inputs.iso-retention-days }}
+          compression-level: 0
+          if-no-files-found: warn
