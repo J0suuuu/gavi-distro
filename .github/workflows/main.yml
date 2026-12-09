@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   build:
-    uses: Eric-Ness/linuxlive/.github/workflows/build.yml@v0.9.4
+    uses: ./.github/workflows/linuxlive-build.yml
     with:
       spec: linuxlive.yaml
       publish-image: true
