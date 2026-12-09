@@ -167,7 +167,7 @@ cat > /etc/systemd/system/gavi-usb-config.service << 'EOF'
 [Unit]
 Description=Importa configuración Gavi del USB live
 After=local-fs.target systemd-udevd.service
-Before=NetworkManager.service linuxlive-kiosk.service reboot-agent.service gavi-net-watchdog.service keep-displays-1080p.service
+Before=NetworkManager.service linuxlive-kiosk.service reboot-agent.service gavi-net-watchdog.service
 
 [Service]
 Type=oneshot
@@ -181,7 +181,6 @@ enable_svc gavi-usb-config.service reboot-agent.service
 cat > /usr/local/bin/gavi-screen << 'PYEOF'
 #!/usr/bin/python3
 import argparse
-import json
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -197,7 +196,7 @@ def read_screen(path):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("name", "url", "firefox"))
+    parser.add_argument("mode", choices=("name", "url"))
     args = parser.parse_args()
     try:
         screen = read_screen(USB_SCREEN_PATH)
@@ -206,29 +205,9 @@ def main():
     url = f"{HOME_URL}?{urlencode({'screen': screen})}"
     if args.mode == "name":
         print(screen)
-    elif args.mode == "url":
-        print(url)
     else:
-        directory = Path("/var/lib/flatpak/extension/org.mozilla.firefox.systemconfig")
-        for arch in sorted(directory.iterdir()) if directory.is_dir() else ():
-            policy = arch / "stable/policies/policies.json"
-            if policy.is_file():
-                data = json.loads(policy.read_text(encoding="utf-8"))
-                policies = data.setdefault("policies", {})
-                policies.setdefault("Preferences", {})["browser.sessionstore.resume_from_crash"] = {
-                    "Value": False, "Status": "locked"
-                }
-                policies["Homepage"] = {
-                    "URL": url, "Locked": True, "StartPage": "homepage"
-                }
-                updated = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-                if updated != policy.read_text(encoding="utf-8"):
-                    temporary = policy.with_suffix(".tmp")
-                    temporary.write_text(updated, encoding="utf-8")
-                    temporary.chmod(0o644)
-                    temporary.replace(policy)
-                return
-        raise FileNotFoundError("No se encontró la política de Firefox Flatpak")
+        print(url)
+
 
 if __name__ == "__main__":
     main()
@@ -263,74 +242,62 @@ enable_svc ssh.service
 # 5. AGENTE DE REINICIO
 # ============================================================
 cat > /usr/local/bin/reboot-agent.py << 'PYEOF'
-#!/usr/bin/env python3
-import json, time, os, sys, subprocess
-import urllib.request, urllib.parse
+#!/usr/bin/python3
+import json
+import subprocess
+import time
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 API = "https://gaviburger.com/api.php"
 SCREEN = subprocess.check_output(["/usr/local/bin/gavi-screen", "name"], text=True).strip()
-STATE_FILE = "/var/lib/reboot-agent-state"
-BOOT_FILE = "/var/lib/reboot-agent-boot"
-
-def log(m): print(f"[reboot-agent] {m}", flush=True)
-
-def api(action):
-    q = urllib.parse.urlencode({"action": action, "screen": SCREEN})
-    req = urllib.request.Request(API + "?" + q + "&_=" + str(time.time_ns()), headers={"User-Agent": "RebootAgent/1.0", "Cache-Control": "no-cache"})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return json.loads(r.read().decode())
-
-def last():
-    try:
-        return open(STATE_FILE).read().strip() if os.path.exists(STATE_FILE) else None
-    except Exception:
-        return None
-
-def save(v):
-    try:
-        open(STATE_FILE, "w").write(str(v))
-    except Exception as e:
-        log(f"error guardando estado: {e}")
-
-def force_reboot():
-    log("=== INICIANDO SECUENCIA DE REINICIO ===")
-    subprocess.run(["systemd-run", "--on-active=7s", "systemctl", "reboot", "-i"], check=True)
 
 
-boot_ts = str(int(time.time()))
-try:
-    prev_boot = open(BOOT_FILE).read().strip() if os.path.exists(BOOT_FILE) else "0"
-    open(BOOT_FILE, "w").write(boot_ts)
-    log(f"Boot detectado: {boot_ts} (anterior: {prev_boot})")
-    try:
-        if int(boot_ts) - int(prev_boot) < 10:
-            log("Posible bucle detectado, esperando 60s..."); time.sleep(60)
-    except Exception: pass
-except Exception: pass
+def log(message):
+    print(f"[reboot-agent] {message}", flush=True)
 
-log(f"Arrancando agente para pantalla: '{SCREEN}'")
+
+def api(action, timeout=5, **parameters):
+    query = urlencode({"action": action, "screen": SCREEN, "_": time.time_ns(), **parameters})
+    request = Request(f"{API}?{query}", headers={
+        "User-Agent": "RebootAgent/1.1",
+        "Cache-Control": "no-cache",
+    })
+    with urlopen(request, timeout=timeout) as response:
+        return json.load(response)
+
+
+log(f"Pantalla: {SCREEN}")
+scheduled = None
 while True:
     try:
         try:
             api("ping_reboot")
-        except Exception as exc:
-            log(f"Ping fallido: {exc}")
-        s = api("get_reboot")
-        pend = s.get("pending", False); rat = s.get("requested_at")
-        log(f"Estado API -> pending={pend}, requested_at={rat}")
-        if pend and rat and str(rat) != str(last()):
-            log(f"¡NUEVA ORDEN! ({rat}). Cancelando y reiniciando...")
-            force_reboot()
-            save(rat)
-            try:
-                q = urllib.parse.urlencode({"action": "cancel_reboot", "screen": SCREEN})
-                req = urllib.request.Request(API + "?" + q + "&_=" + str(time.time_ns()), headers={"User-Agent": "RebootAgent/1.0", "Cache-Control": "no-cache"})
-                with urllib.request.urlopen(req, timeout=5) as r: log(f"cancel_reboot: {r.read().decode()}")
-            except Exception as e: log(f"Error cancelando: {e}")
-            time.sleep(30)
-    except Exception as e:
-        log(f"error de conexion: {e}")
+        except (OSError, ValueError) as error:
+            log(f"Ping fallido: {error}")
+        order = api("get_reboot")
+        requested_at = order.get("requested_at")
+        if order.get("pending") is True and requested_at:
+            if scheduled != requested_at:
+                subprocess.run([
+                    "/usr/bin/systemd-run", "--on-active=20s",
+                    "--timer-property=AccuracySec=1s", "--",
+                    "/usr/bin/systemctl", "--no-block", "reboot", "-i",
+                ], check=True, timeout=5)
+                scheduled = requested_at
+                log(f"Reinicio programado para la orden {requested_at}")
+            result = api("cancel_reboot", timeout=3, requested_at=requested_at)
+            if result.get("ok") is not True:
+                raise ValueError("La API no confirmó la retirada de la orden")
+            log(f"Orden {requested_at} retirada de la cola")
+            time.sleep(25)
+            scheduled = None
+        else:
+            scheduled = None
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        log(f"Error procesando la orden: {error}")
     time.sleep(5)
+
 PYEOF
 chmod +x /usr/local/bin/reboot-agent.py
 
@@ -399,122 +366,105 @@ EOF
 enable_svc gavi-net-watchdog.service multi-user.target
 
 # ============================================================
-# 7. PANTALLAS 1080p + ROTACIÓN DINÁMICA DESDE JSON (CADA 60s)
+# 7. ROTACIÓN DINÁMICA EN LA SESIÓN WAYLAND DEL KIOSCO
 # ============================================================
-cat > /usr/local/bin/gavi-mutter.py << 'PYEOF'
+cat > /usr/local/bin/gavi-display-rotation << 'PYEOF'
+#!/usr/bin/python3
+import json
+import subprocess
 import sys
-from gi.repository import Gio, GLib
+import time
+from urllib.request import Request, urlopen
 
-rotation = {"normal": 0, "90": 1, "180": 2, "270": 3}[sys.argv[1]]
-name = "org.gnome.Mutter.DisplayConfig"
-bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-
-def call(method, args):
-    return bus.call_sync(name, "/org/gnome/Mutter/DisplayConfig", name,
-                         method, args, None, Gio.DBusCallFlags.NONE, 10000, None).unpack()
-
-serial, monitors, logical, props = call("GetCurrentState", None)
-modes = {spec[0]: next((m for m in available if m[-1].get("is-current")), None)
-         for spec, available, _ in monitors}
-if any(group[3] != rotation for group in logical):
-    layout = []
-    x = 0
-    for _, _, scale, _, primary, specs, _ in sorted(logical, key=lambda g: g[:2]):
-        outputs = [(spec[0], modes[spec[0]][0], {}) for spec in specs]
-        layout.append((x, 0, scale, rotation, primary, outputs))
-        mode = modes[specs[0][0]]
-        width = mode[2] if rotation % 2 else mode[1]
-        x += round(width / scale) if props.get("layout-mode", 1) == 1 else width
-    call("ApplyMonitorsConfig", GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})",
-                                             (serial, 1, layout, {})))
-PYEOF
-
-cat > /usr/local/bin/keep-displays-1080p.sh << 'EOF'
-#!/bin/bash
-KUSER=linuxlive-kiosk
-
-get_rotation() {
-    python3 -c '
-import urllib.request, json, sys
-screen_name = sys.argv[1] if len(sys.argv) > 1 else "default"
-try:
-    with urllib.request.urlopen("https://gaviburger.com/orientacion.json", timeout=5) as r:
-        data = json.loads(r.read().decode())
-    data = {k.strip().casefold(): v for k, v in data.items()}
-    o = data.get(screen_name.strip().casefold(), data.get("default", "normal")).lower().strip()
-    if o in ["vertical","90"]: print("90")
-    elif o in ["invertida","180"]: print("180")
-    elif o in ["izquierda"]: print("90")
-    elif o in ["derecha","270"]: print("270")
-    else: print("normal")
-except Exception as exc: sys.exit(str(exc))
-' "$1"
+URL = "https://gaviburger.com/orientacion.json"
+TRANSFORMS = {
+    "normal": "normal", "horizontal": "normal", "0": "normal",
+    "vertical": "90", "izquierda": "90", "90": "90",
+    "invertida": "180", "180": "180",
+    "derecha": "270", "270": "270",
 }
 
-while true; do
-    if id "$KUSER" >/dev/null 2>&1; then
-        XRD=/run/user/$(id -u "$KUSER")
-        for socket in "$XRD"/wayland-*; do
-            [ -S "$socket" ] || continue
-            WLD=${socket##*/}
-            break
-        done
-        if [ -z "${WLD:-}" ] || [ ! -S "$XRD/$WLD" ]; then
-            unset WLD
-            sleep 10
+
+def get_transform(screen):
+    request = Request(f"{URL}?_={time.time_ns()}", headers={"Cache-Control": "no-cache"})
+    with urlopen(request, timeout=5) as response:
+        data = json.loads(response.read().decode("utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError("Se esperaba un objeto JSON con las pantallas")
+    normalized = {name.strip().casefold(): value for name, value in data.items()}
+    value = data.get(screen, normalized.get(screen.casefold(), normalized.get("default", "normal")))
+    transform = TRANSFORMS.get(str(value).strip().casefold())
+    if transform is None:
+        raise ValueError(f"Orientación desconocida para {screen}: {value!r}")
+    return transform
+
+
+def apply_transform(transform):
+    report = subprocess.check_output(["wlr-randr"], text=True, timeout=10)
+    outputs = {}
+    for line in report.splitlines():
+        if line and not line[0].isspace():
+            name = line.split(maxsplit=1)[0]
+            outputs[name] = []
+        elif line.strip() and outputs:
+            outputs[name].append(line.strip())
+    command = ["wlr-randr"]
+    for name, properties in outputs.items():
+        if "Enabled: yes" not in properties:
             continue
-        fi
-        SCREEN_NAME=$(/usr/local/bin/gavi-screen name) || exit 1
-        if new_rotation=$(get_rotation "$SCREEN_NAME"); then
-            ROTATION=$new_rotation
-        fi
-        if [ -z "${ROTATION:-}" ]; then
-            sleep 10
-            continue
-        fi
-        echo "$SCREEN_NAME: rotación $ROTATION"
-        if pgrep -u "$KUSER" -x gnome-shell >/dev/null; then
-            runuser -u "$KUSER" -- env XDG_RUNTIME_DIR="$XRD" DBUS_SESSION_BUS_ADDRESS="unix:path=$XRD/bus" /usr/bin/python3 /usr/local/bin/gavi-mutter.py "$ROTATION"
-            sleep 60
-            continue
-        fi
-        for connector in /sys/class/drm/card*-HDMI-A-*/status; do
-            [ -r "$connector" ] && read -r status < "$connector" && [ "$status" = connected ] || continue
-            output=${connector%/status}
-            output=${output#*/card}
-            output=${output#*-}
-            timeout 10s runuser -u "$KUSER" -- env XDG_RUNTIME_DIR="$XRD" WAYLAND_DISPLAY="$WLD" \
-                wlr-randr --output "$output" --mode 1920x1080 --pos 0,0 --transform "$ROTATION" ||
-                timeout 10s runuser -u "$KUSER" -- env XDG_RUNTIME_DIR="$XRD" WAYLAND_DISPLAY="$WLD" \
-                    wlr-randr --output "$output" --transform "$ROTATION"
-        done
-    fi
-    sleep 60
-done
+        options = []
+        if f"Transform: {transform}" not in properties:
+            options.extend(["--transform", transform])
+        modes = [line for line in properties if line.startswith("1920x1080 px")]
+        if modes and not any("current" in mode for mode in modes):
+            options.extend(["--mode", "1920x1080"])
+        if options:
+            command.extend(["--output", name, *options])
+    if len(command) > 1:
+        subprocess.run(command, check=True, timeout=10)
+
+
+def main(screen):
+    transform = None
+    while True:
+        try:
+            transform = get_transform(screen)
+        except (OSError, ValueError) as error:
+            print(f"Orientación de {screen}: {error}", file=sys.stderr, flush=True)
+        if transform is not None:
+            try:
+                apply_transform(transform)
+            except (OSError, subprocess.SubprocessError) as error:
+                print(f"No se pudo rotar {screen}: {error}", file=sys.stderr, flush=True)
+                time.sleep(10)
+                continue
+        time.sleep(60 if transform else 10)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
+PYEOF
+chmod 0755 /usr/local/bin/gavi-display-rotation
+
+# Cage invoca este programa con el socket Wayland de la sesión.
+# La URL dinámica se pasa a Firefox sin reescribir las políticas de la ISO.
+cat > /usr/local/bin/gavi-kiosk-app << 'EOF'
+#!/bin/sh
+set -eu
+screen=$(/usr/local/bin/gavi-screen name)
+url=$(/usr/local/bin/gavi-screen url)
+/usr/local/bin/gavi-display-rotation "$screen" &
+rotation_pid=$!
+trap 'kill "$rotation_pid" 2>/dev/null || true' EXIT
+flatpak run --nosocket=wayland --socket=x11 org.mozilla.firefox --kiosk "$url"
 EOF
-chmod +x /usr/local/bin/keep-displays-1080p.sh
+chmod 0755 /usr/local/bin/gavi-kiosk-app
 
-cat > /etc/systemd/system/keep-displays-1080p.service << 'EOF'
-[Unit]
-Description=Keep displays at 1080p with dynamic rotation (continuous)
-After=linuxlive-kiosk.service
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/keep-displays-1080p.sh
-Restart=always
-RestartSec=10
-
-[Install]
-WantedBy=graphical.target
-EOF
-enable_svc keep-displays-1080p.service graphical.target
-
-# Aplica la política antes del arranque inicial y de cada reinicio del kiosco.
 install -d /etc/systemd/system/linuxlive-kiosk.service.d
-cat > /etc/systemd/system/linuxlive-kiosk.service.d/10-gavi-firefox.conf << 'EOF'
+cat > /etc/systemd/system/linuxlive-kiosk.service.d/10-gavi-kiosk.conf << 'EOF'
 [Service]
-ExecStartPre=+/usr/local/bin/gavi-screen firefox
+ExecStart=
+ExecStart=/usr/bin/cage -d -s -- /usr/local/bin/gavi-kiosk-app
 EOF
 
 # ============================================================
