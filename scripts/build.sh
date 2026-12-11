@@ -310,9 +310,15 @@ while True:
         order = api("get_reboot")
         requested_at = order.get("requested_at")
         if order.get("pending") is True and requested_at:
-            result = api("cancel_reboot", timeout=3, requested_at=requested_at)
-            if result.get("ok") is not True:
+            result = api("reboot_done", timeout=3)
+            if result.get("status") != "ok" or result.get("cleared") is not True:
                 raise ValueError(f"La API no confirmó la retirada de la orden {requested_at}")
+            remaining = api("get_reboot")
+            if remaining.get("error") or (
+                remaining.get("pending") is True
+                and str(remaining.get("requested_at")) == str(requested_at)
+            ):
+                raise ValueError(f"No se pudo verificar la retirada de la orden {requested_at}")
             log(f"Orden {requested_at} retirada de la cola")
             subprocess.run([
                 "/usr/bin/systemd-run", "--on-active=20s",
