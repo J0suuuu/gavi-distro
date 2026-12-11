@@ -301,7 +301,6 @@ def api(action, timeout=5, **parameters):
 
 
 log(f"Pantalla: {SCREEN}")
-scheduled = None
 while True:
     try:
         try:
@@ -311,22 +310,17 @@ while True:
         order = api("get_reboot")
         requested_at = order.get("requested_at")
         if order.get("pending") is True and requested_at:
-            if scheduled != requested_at:
-                subprocess.run([
-                    "/usr/bin/systemd-run", "--on-active=20s",
-                    "--timer-property=AccuracySec=1s", "--",
-                    "/usr/bin/systemctl", "--no-block", "reboot", "-i",
-                ], check=True, timeout=5)
-                scheduled = requested_at
-                log(f"Reinicio programado para la orden {requested_at}")
             result = api("cancel_reboot", timeout=3, requested_at=requested_at)
             if result.get("ok") is not True:
-                raise ValueError("La API no confirmó la retirada de la orden")
+                raise ValueError(f"La API no confirmó la retirada de la orden {requested_at}")
             log(f"Orden {requested_at} retirada de la cola")
+            subprocess.run([
+                "/usr/bin/systemd-run", "--on-active=20s",
+                "--timer-property=AccuracySec=1s", "--",
+                "/usr/bin/systemctl", "--no-block", "reboot", "-i",
+            ], check=True, timeout=5)
+            log(f"Reinicio programado para la orden {requested_at}")
             time.sleep(25)
-            scheduled = None
-        else:
-            scheduled = None
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         log(f"Error procesando la orden: {error}")
     time.sleep(5)
