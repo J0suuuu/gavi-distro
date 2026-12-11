@@ -37,6 +37,34 @@ https://docs.linuxlive.com/spec/building-locally/ for the full list.
     sudo podman build -t localhost/gavi-burger build/ctx
     sudo bash scripts/assemble-iso.sh build/ctx localhost/gavi-burger build/gavi-burger.iso
 
+## Configurar el USB desde Windows y arrancar sin persistencia
+
+Graba la ISO de esta versión. En Rufus, usa el modo ISO si está disponible.
+La unidad de arranque debe ser escribible y mostrar la carpeta `casper`.
+A su lado, crea la carpeta `gavi` con estos archivos:
+
+| Archivo | Contenido en una sola línea |
+| --- | --- |
+| `gavi/pantalla.txt` | `Pantalla 1` o el nombre exacto del panel |
+| `gavi/wifi-nombre.txt` | Nombre exacto de la red Wi-Fi |
+| `gavi/wifi-clave.txt` | Clave de la red WPA personal |
+
+Guárdalos como texto UTF-8, sin comillas. Comprueba en el Explorador de
+Windows que no terminen en `.txt.txt`. La ISO importa los tres archivos en
+cada arranque live, también sin persistencia. El perfil Wi-Fi se crea en
+memoria. La clave del USB queda en texto plano.
+
+Si la unidad está en solo lectura (por ejemplo, una imagen grabada en DD
+con ISO9660), vuelve a grabar la ISO con un método que deje escribible la
+partición de arranque. Otros volúmenes del USB no se examinan.
+
+Si omites `pantalla.txt`, se usa `/etc/gavi/pantalla.txt`, que tiene
+`Pantalla 1` por defecto. Puedes editar ese archivo con `sudoedit` en un
+sistema instalado o en un live con persistencia. Si el USB incluye un nombre,
+ese nombre tiene prioridad en modo live. Comprueba la URL activa con
+`/usr/local/bin/gavi-screen url`. Para SSH, configura una cuenta local con tu
+clave pública o una contraseña propia.
+
 ## Then boot it
 
 Put the ISO on a USB stick and start a PC from it: https://linuxlive.com/learn/

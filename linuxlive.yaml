@@ -14,15 +14,30 @@ branding:
 settings:
   autologin: true
 firefox:
-  homepage: "https://supermercadosalacasa.es/index.php?screen=Avenida%20entrada"
+  # Pantalla predeterminada. El USB puede cambiarla al arrancar.
+  homepage: "https://supermercadosalacasa.es/index.php?screen=Pantalla+1"
 kiosk:
   app: firefox
 persistence: true
 # Your own additions. Scripts and repos run as root; read them before you share the distro.
 packages:
-  - xdotool
   - openssh-server
   - network-manager
+  - wlr-randr
+  # --- watchdog de pantalla negra ---
+  - imagemagick        # magick/convert: mide el % de pixeles negros
+  - grim               # captura en Wayland/wlroots (cage)
+  - scrot              # captura de respaldo si algun dia es X11
+  # --- ya las usan tus otros scripts (la base minimizada puede no traerlas) ---
+  - curl               # gavi-net-watchdog.sh
+  - python3            # reboot-agent.py y keep-displays-1080p.sh
+  - ca-certificates    # HTTPS de supermercadosalacasa.es en python/urllib
+  - procps             # pgrep
+
+files:
+  - {src: gavi/pantalla.txt, dest: /usr/share/gavi/defaults/pantalla.txt}
+  - {src: gavi/wifi-nombre.txt, dest: /usr/share/gavi/defaults/wifi-nombre.txt}
+  - {src: gavi/wifi-clave.txt, dest: /usr/share/gavi/defaults/wifi-clave.txt}
 
 scripts:
   build:
