@@ -18,7 +18,11 @@ enable_svc() {
 # Configuración persistente de cada equipo
 install -d -m 0755 /etc/gavi
 if [ ! -e /etc/gavi/pantalla.txt ]; then
-    printf '%s\n' 'Pantalla 1' > /etc/gavi/pantalla.txt
+    if [ -s /usr/share/gavi/defaults/pantalla.txt ]; then
+        install -m 0644 /usr/share/gavi/defaults/pantalla.txt /etc/gavi/pantalla.txt
+    else
+        printf '%s\n' 'Pantalla 1' > /etc/gavi/pantalla.txt
+    fi
 fi
 
 # Importa la configuración del medio live en cada arranque.
@@ -47,15 +51,15 @@ def read_line(path):
 
 def write_file(path, content, mode):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
-        temporary = Path(file.name)
-        try:
+    file = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    temporary = Path(file.name)
+    try:
+        with file:
             file.write(content)
-            file.flush()
-            temporary.chmod(mode)
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        temporary.chmod(mode)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def wifi_profile(ssid, password):
@@ -91,6 +95,17 @@ method=auto
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--install", nargs=2, type=Path, metavar=("MEDIO", "DESTINO"))
+    args = parser.parse_args()
+    if args.install:
+        medium, root = args.install
+        directory = medium / "gavi"
+        if directory.is_dir() and not directory.is_symlink():
+            apply_config(directory, False, root=root, use_defaults=False)
+        return
+
     directory = next(
         (medium / "gavi" for medium in MEDIA
          if os.path.ismount(medium) and (medium / "gavi").is_dir()
@@ -124,20 +139,21 @@ def main():
     if defaults.is_dir() and (live or not Path("/etc/NetworkManager/system-connections/gavi-usb.nmconnection").exists()):
         apply_config(defaults, live)
 
-def apply_config(directory, live):
+def apply_config(directory, live, root=Path("/"), use_defaults=True):
     print(f"Gavi: configuración desde {directory}")
     defaults = Path("/usr/share/gavi/defaults")
     def supplied(name):
         path = directory / name
         return path.exists() and path.lstat().st_size > 0
-    target = RUNTIME if live else Path("/etc/gavi")
-    profile = WIFI_PROFILE if live else Path("/etc/NetworkManager/system-connections") / WIFI_PROFILE.name
-    screen_ok = False
+    target = RUNTIME if live else root / "etc/gavi"
+    profile = WIFI_PROFILE if live else root / "etc/NetworkManager/system-connections" / WIFI_PROFILE.name
+    imported = False
     try:
         source = directory if supplied("pantalla.txt") else defaults
-        screen = read_line(source / "pantalla.txt").strip()
-        write_file(target / "pantalla.txt", screen + "\n", 0o644)
-        screen_ok = True
+        if source != defaults or (use_defaults and (live or not (target / "pantalla.txt").exists())):
+            screen = read_line(source / "pantalla.txt").strip()
+            write_file(target / "pantalla.txt", screen + "\n", 0o644)
+            imported = source != defaults
     except FileNotFoundError:
         pass
     except (OSError, ValueError):
@@ -145,23 +161,40 @@ def apply_config(directory, live):
 
     try:
         source = directory if supplied("wifi-nombre.txt") or supplied("wifi-clave.txt") else defaults
-        ssid = read_line(source / "wifi-nombre.txt")
-        password = read_line(source / "wifi-clave.txt")
-        write_file(profile, wifi_profile(ssid, password), 0o600)
-        print("Gavi: perfil Wi-Fi preparado para NetworkManager")
-        if screen_ok and not live and directory != defaults:
-            write_file(target / "imported", "ok\n", 0o600)
+        if source != defaults or use_defaults:
+            ssid = read_line(source / "wifi-nombre.txt")
+            password = read_line(source / "wifi-clave.txt")
+            write_file(profile, wifi_profile(ssid, password), 0o600)
+            print("Gavi: perfil Wi-Fi preparado para NetworkManager")
+            imported = imported or source != defaults
     except FileNotFoundError:
         if (directory / "wifi-nombre.txt").exists() or (directory / "wifi-clave.txt").exists():
             print("Gavi USB: configura los dos archivos de Wi-Fi.")
     except (OSError, ValueError):
         print("Gavi USB: revisa los archivos de Wi-Fi.")
 
+    if imported and not live:
+        write_file(target / "imported", "ok\n", 0o600)
+
 
 if __name__ == "__main__":
     main()
 PYEOF
 chmod 0755 /usr/local/bin/gavi-usb-config
+
+# El instalador extrae la imagen original. Importa los datos del medio en el
+# disco destino después de la extracción, antes del primer arranque.
+python3 - << 'PYEOF'
+from pathlib import Path
+
+installer = Path("/usr/libexec/linuxlive/install-to-disk")
+text = installer.read_text()
+anchor = 'wait "$copy" || die "copying the system failed"\n'
+hook = '/usr/local/bin/gavi-usb-config --install "$(dirname "$(dirname "$squashfs")")" "$target"\n'
+if text.count(anchor) != 1:
+    raise SystemExit("No se encontró el punto de importación en el instalador de LinuxLive")
+installer.write_text(text.replace(anchor, anchor + hook))
+PYEOF
 
 cat > /etc/systemd/system/gavi-usb-config.service << 'EOF'
 [Unit]
@@ -189,7 +222,7 @@ USB_SCREEN_PATH = Path("/run/gavi/pantalla.txt")
 HOME_URL = "https://gaviburger.com/index.php"
 
 def read_screen(path):
-    screen = path.read_text(encoding="utf-8").strip()
+    screen = path.read_text(encoding="utf-8-sig").strip()
     if not screen or len(screen.splitlines()) != 1:
         raise ValueError(f"{path}: escribe un nombre de pantalla en una sola línea")
     return screen
