@@ -399,7 +399,7 @@ EOF
 enable_svc gavi-net-watchdog.service multi-user.target
 
 # ============================================================
-# 7. ROTACIÓN DINÁMICA EN LA SESIÓN WAYLAND DEL KIOSCO
+# 7. MODO DE PANTALLA Y ROTACIÓN EN LA SESIÓN WAYLAND DEL KIOSCO
 # ============================================================
 cat > /usr/local/bin/gavi-display-rotation << 'PYEOF'
 #!/usr/bin/python3
@@ -432,7 +432,7 @@ def get_transform(screen):
     return transform
 
 
-def apply_transform(transform):
+def configure_displays(transform):
     report = subprocess.check_output(["wlr-randr"], text=True, timeout=10)
     outputs = {}
     for line in report.splitlines():
@@ -443,10 +443,15 @@ def apply_transform(transform):
             outputs[name].append(line.strip())
     command = ["wlr-randr"]
     for name, properties in outputs.items():
-        if "Enabled: yes" not in properties:
-            continue
         options = []
-        if f"Transform: {transform}" not in properties:
+        if "Enabled: yes" not in properties:
+            options.append("--on")
+        if "Position: 0,0" not in properties:
+            options.extend(["--pos", "0,0"])
+        if not any(line.startswith("Scale: ") and float(line.split()[1]) == 1
+                   for line in properties):
+            options.extend(["--scale", "1"])
+        if transform is not None and f"Transform: {transform}" not in properties:
             options.extend(["--transform", transform])
         modes = [line for line in properties if line.startswith("1920x1080 px")]
         if modes and not any("current" in mode for mode in modes):
@@ -457,21 +462,29 @@ def apply_transform(transform):
         subprocess.run(command, check=True, timeout=10)
 
 
+def refresh_displays(screen, transform):
+    try:
+        configure_displays(transform)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"No se pudieron configurar las pantallas de {screen}: {error}",
+              file=sys.stderr, flush=True)
+        return False
+    return True
+
+
 def main(screen):
     transform = None
     while True:
+        configured = refresh_displays(screen, transform)
         try:
-            transform = get_transform(screen)
+            requested = get_transform(screen)
         except (OSError, ValueError) as error:
             print(f"Orientación de {screen}: {error}", file=sys.stderr, flush=True)
-        if transform is not None:
-            try:
-                apply_transform(transform)
-            except (OSError, subprocess.SubprocessError) as error:
-                print(f"No se pudo rotar {screen}: {error}", file=sys.stderr, flush=True)
-                time.sleep(10)
-                continue
-        time.sleep(60 if transform else 10)
+        else:
+            if requested != transform:
+                transform = requested
+                configured = refresh_displays(screen, transform)
+        time.sleep(60 if configured and transform is not None else 10)
 
 
 if __name__ == "__main__":
