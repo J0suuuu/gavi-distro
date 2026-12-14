@@ -15,6 +15,38 @@ enable_svc() {
     ln -sf "$path" "/etc/systemd/system/${target}.wants/${svc}"
 }
 
+# Hora peninsular española y reinicio diario.
+ln -sfn /usr/share/zoneinfo/Europe/Madrid /etc/localtime
+printf '%s\n' 'Europe/Madrid' > /etc/timezone
+enable_svc systemd-timesyncd.service
+
+cat > /etc/systemd/system/gavi-daily-reboot.service << 'EOF'
+[Unit]
+Description=Reinicio diario de Gavi Burger
+
+[Service]
+Type=oneshot
+Environment=TZ=Europe/Madrid
+# Si NTP adelanta el reloj y se salta las 08:00, omite ese reinicio.
+ExecCondition=/bin/sh -c 'test "$(/usr/bin/date +%%H:%%M)" = 08:00'
+ExecStart=/usr/bin/systemctl --no-block reboot
+EOF
+
+cat > /etc/systemd/system/gavi-daily-reboot.timer << 'EOF'
+[Unit]
+Description=Reinicio diario a las 08:00 (hora peninsular española)
+
+[Timer]
+OnCalendar=*-*-* 08:00:00 Europe/Madrid
+AccuracySec=1s
+Persistent=false
+WakeSystem=false
+
+[Install]
+WantedBy=timers.target
+EOF
+enable_svc gavi-daily-reboot.timer timers.target
+
 # Configuración persistente de cada equipo
 install -d -m 0755 /etc/gavi
 if [ ! -e /etc/gavi/pantalla.txt ]; then
