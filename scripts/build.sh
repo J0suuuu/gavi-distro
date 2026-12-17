@@ -439,9 +439,12 @@ import json
 import subprocess
 import sys
 import time
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.request import Request, urlopen
 
 URL = "https://gaviburger.com/orientacion.json"
+STATE = Path("/var/lib/gavi-display-rotation/orientation.json")
 TRANSFORMS = {
     "normal": "normal", "horizontal": "normal", "0": "normal",
     "vertical": "90", "izquierda": "90", "90": "90",
@@ -504,8 +507,32 @@ def refresh_displays(screen, transform):
     return True
 
 
+def read_saved_transform(screen):
+    try:
+        saved = json.loads(STATE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(saved, dict) and saved.get("screen") == screen:
+        transform = saved.get("transform")
+        if transform in TRANSFORMS.values():
+            return transform
+    return None
+
+
+def save_transform(screen, transform):
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=STATE.parent,
+                            delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            json.dump({"screen": screen, "transform": transform}, file)
+            file.close()
+            temporary.replace(STATE)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 def main(screen):
-    transform = None
+    saved = transform = read_saved_transform(screen)
     while True:
         configured = refresh_displays(screen, transform)
         try:
@@ -516,6 +543,14 @@ def main(screen):
             if requested != transform:
                 transform = requested
                 configured = refresh_displays(screen, transform)
+        if configured and transform is not None and transform != saved:
+            try:
+                save_transform(screen, transform)
+            except OSError as error:
+                print(f"No se pudo guardar la orientación de {screen}: {error}",
+                      file=sys.stderr, flush=True)
+            else:
+                saved = transform
         time.sleep(60 if configured and transform is not None else 10)
 
 
@@ -541,6 +576,7 @@ chmod 0755 /usr/local/bin/gavi-kiosk-app
 install -d /etc/systemd/system/linuxlive-kiosk.service.d
 cat > /etc/systemd/system/linuxlive-kiosk.service.d/10-gavi-kiosk.conf << 'EOF'
 [Service]
+StateDirectory=gavi-display-rotation
 ExecStart=
 ExecStart=/usr/bin/cage -d -s -- /usr/local/bin/gavi-kiosk-app
 EOF
